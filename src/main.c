@@ -8285,6 +8285,20 @@ static void build_ui(void) {
         }
     }
 
+    /* Focused panel: frame everything below its tab strip, so it's clear
+       where keys and paste go. Hidden with a single visible panel (nothing to
+       tell apart) and while a drag outlines its own target panel. */
+    if (g_zoom_panel < 0 && layout_panel_count(&g_app.layout) > 1 &&
+        g_drop_hover_panel < 0 && !(g_tab_drag_active && g_tab_drag_docking)) {
+        Renderer* r = &g_renderer;
+        LNode* n = prect(g_app.active_panel);
+        float fx = n->x, fw = n->w, fy = n->y + TAB_BAR_H, fh = n->h - TAB_BAR_H;
+        render_quad(r, fx, fy, fw, 2, COL_ACCENT);
+        render_quad(r, fx, fy + fh - 2, fw, 2, COL_ACCENT);
+        render_quad(r, fx, fy, 2, fh, COL_ACCENT);
+        render_quad(r, fx + fw - 2, fy, 2, fh, COL_ACCENT);
+    }
+
     /* Restore real input BEFORE the overlays render so their own widgets
        see clicks / hover. */
     if (overlay_open) {
