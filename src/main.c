@@ -88,6 +88,10 @@ static float details_type_x(float lx, float lw) {
 #define IDM_ADD_BOOKMARK    1014
 #define IDM_REMOVE_BOOKMARK 1015
 #define IDM_OPEN_WITH       1016
+#define IDM_PROJECT_OPEN    1023
+#define IDM_PROJECT_UPDATE  1024
+#define IDM_PROJECT_RENAME  1025
+#define IDM_PROJECT_DELETE  1026
 #define IDM_VIEW_DETAILS    1020
 #define IDM_VIEW_SMALL      1021
 #define IDM_VIEW_LARGE      1022
@@ -1951,10 +1955,8 @@ static void close_tab(int idx) {
    being read and the loop would re-read its own output. */
 static int g_tabs_loading = 0;
 
-static void tabs_load(const char* fallback) {
+static void tabs_load(const char* fp, const char* fallback) {
     g_tabs_loading = 1;
-    char fp[MAX_PATH];
-    app_data_file("tabs.txt", fp, MAX_PATH);
     FILE* f = u8_fopen(fp, "rb");
     int saved_active[MAX_PANELS] = {0};
     int saved_active_panel = 0;
@@ -2051,6 +2053,11 @@ static void tabs_load(const char* fallback) {
 
 /* ---- Sidebar init ---- */
 #define BOOKMARKS_SECTION 0
+#define PROJECTS_SECTION  3
+/* Top-to-bottom order of the sections on screen */
+static const int SIDEBAR_ORDER[] = { PROJECTS_SECTION, BOOKMARKS_SECTION, 1, 2 };
+static float g_sidebar_scroll = 0;
+static void projects_load(void);
 
 static void add_sb(SidebarSection* s, const char* name, const char* path,
                    const char* sp, uint32_t col) {
@@ -2088,12 +2095,9 @@ static void bookmarks_filepath(char* out, int n) {
     app_data_file("bookmarks.txt", out, n);
 }
 
-static void tabs_save(void) {
-    if (g_tabs_loading) return;
-    char fp[MAX_PATH];
-    app_data_file("tabs.txt", fp, MAX_PATH);
+static int tabs_write(const char* fp) {
     FILE* f = u8_fopen(fp, "wb");
-    if (!f) return;
+    if (!f) return 0;
     const Layout* L = &g_app.layout;
     fprintf(f, "layout=%d\n", L->root);
     for (int i = 0; i < MAX_LNODES; i++) {
@@ -2110,7 +2114,15 @@ static void tabs_save(void) {
         for (int i = 0; i < P->tab_count; i++)
             fprintf(f, "%s\n", P->tabs[i].path);
     }
-    fclose(f);
+    int ok = !ferror(f);
+    return fclose(f) == 0 && ok;
+}
+
+static void tabs_save(void) {
+    if (g_tabs_loading) return;
+    char fp[MAX_PATH];
+    app_data_file("tabs.txt", fp, MAX_PATH);
+    tabs_write(fp);
 }
 
 /* ---- Per-folder sort preferences (LRU, bounded) ---- */
@@ -2504,24 +2516,22 @@ static void bookmarks_load(void) {
     fclose(f);
 }
 
-/* Hit-test sidebar: returns 1 if (mx,my) is on a bookmark item, sets *out_idx */
-static int sidebar_hit_bookmark(int mx, int my, int* out_idx) {
-    if (mx < 0 || mx >= SIDEBAR_W) return 0;
-    float sy = TAB_BAR_H + 4;
-    for (int s = 0; s < g_app.section_count; s++) {
+/* Hit-test sidebar: section of the item at (mx,my), or -1; sets *out_idx */
+static int sidebar_hit_item(int mx, int my, int* out_idx) {
+    if (mx < 0 || mx >= SIDEBAR_W || my < TAB_BAR_H) return -1;
+    float sy = TAB_BAR_H + 4 - g_sidebar_scroll;
+    for (int k = 0; k < g_app.section_count; k++) {
+        int s = SIDEBAR_ORDER[k];
         SidebarSection* sec = &g_app.sections[s];
         sy += 22;
         if (!sec->expanded) continue;
         for (int i = 0; i < sec->item_count; i++) {
-            if (my >= sy && my < sy + 21) {
-                if (s == BOOKMARKS_SECTION) { *out_idx = i; return 1; }
-                return 0;
-            }
+            if (my >= sy && my < sy + 21) { *out_idx = i; return s; }
             sy += 21;
         }
         sy += 4;
     }
-    return 0;
+    return -1;
 }
 
 #define STORAGE_SECTION 1
@@ -2587,7 +2597,10 @@ static void init_sidebar(void) {
         add_sb(s, "Recycle Bin", "shell:RecycleBinFolder", "", COL_ACCENT);
         s->items[s->item_count - 1].icon_tex = get_special_folder_icon(CSIDL_BITBUCKET);
     }
-    g_app.section_count = 3;
+    s = &g_app.sections[PROJECTS_SECTION];
+    strcpy(s->title, "Projects"); s->expanded = 1;
+    projects_load();
+    g_app.section_count = 4;
 
     /* Load icons. Places use PIDL shell icons; This PC uses CSIDL_DRIVES.
        Bookmarks/Storage use simple path icons (drives don't need shell namespace). */
@@ -2596,6 +2609,7 @@ static void init_sidebar(void) {
         int is_places = (si == 2);
         for (int i = 0; i < sec->item_count; i++) {
             SidebarItem* it = &sec->items[i];
+            if (si == PROJECTS_SECTION) continue;   /* drawn as a glyph */
             if (it->icon_tex) continue; /* pre-set (e.g., Recycle Bin) */
             GLuint tex = 0;
             if (is_places && i == 0) /* This PC */
@@ -2664,6 +2678,14 @@ static void make_unique_name(const char* dir, const char* base_name, char* out, 
         if (!path_exists(path)) return;
     }
     strncpy(out, base_name, out_n - 1); out[out_n-1] = 0;
+}
+
+static HFONT edit_font(void) {
+    if (!g_edit_font)
+        g_edit_font = CreateFontW(-12, 0, 0, 0, FW_SEMIBOLD, 0, 0, 0,
+            DEFAULT_CHARSET, OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS,
+            ANTIALIASED_QUALITY, DEFAULT_PITCH|FF_DONTCARE, L"Segoe UI Semibold");
+    return g_edit_font;
 }
 
 /* ---- Inline rename ---- */
@@ -2799,11 +2821,7 @@ static void addr_edit_start(float x, float y, float w, float h) {
         g_addr_x, g_addr_y, g_addr_w, g_addr_h,
         g_hwnd, NULL, GetModuleHandle(NULL), NULL);
 
-    if (!g_edit_font)
-        g_edit_font = CreateFontW(-12, 0, 0, 0, FW_SEMIBOLD, 0, 0, 0,
-            DEFAULT_CHARSET, OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS,
-            ANTIALIASED_QUALITY, DEFAULT_PITCH|FF_DONTCARE, L"Segoe UI Semibold");
-    SendMessageW(g_addr_hwnd, WM_SETFONT, (WPARAM)g_edit_font, TRUE);
+    SendMessageW(g_addr_hwnd, WM_SETFONT, (WPARAM)edit_font(), TRUE);
     SendMessageW(g_addr_hwnd, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN,
                  MAKELPARAM(6, 6));
     {
@@ -2852,11 +2870,7 @@ static void inline_rename_start(int idx) {
         g_hwnd, NULL, GetModuleHandle(NULL), NULL);
 
     /* Style the edit: use same font, dark theme */
-    if (!g_edit_font)
-        g_edit_font = CreateFontW(-12, 0, 0, 0, FW_SEMIBOLD, 0, 0, 0,
-            DEFAULT_CHARSET, OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS,
-            ANTIALIASED_QUALITY, DEFAULT_PITCH|FF_DONTCARE, L"Segoe UI Semibold");
-    SendMessageW(g_edit_hwnd, WM_SETFONT, (WPARAM)g_edit_font, TRUE);
+    SendMessageW(g_edit_hwnd, WM_SETFONT, (WPARAM)edit_font(), TRUE);
     SendMessageW(g_edit_hwnd, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN,
                  MAKELPARAM(2, 2));
     {
@@ -3379,9 +3393,205 @@ static void panel_focus_dir(int dx, int dy) {
     g_needs_redraw = 1;
 }
 
+/* ---- Projects ----
+   A project is a saved arrangement of panels and tabs: one file in
+   %APPDATA%\filepathx\projects, named after the project, in the tabs.txt
+   format. Opening one replaces the current panels; browsing afterwards
+   doesn't change the file until the user updates it. */
+#define WM_PROJECT_EDIT_DONE (WM_APP + 33)   /* lParam = the edit that lost focus */
+static HWND    g_proj_hwnd;                  /* name editor over a sidebar row */
+static int     g_proj_edit_idx = -1;
+static WNDPROC g_proj_oldproc;
+static char    g_proj_open_path[MAX_PATH];   /* opened at the start of the next frame */
+
+static void project_file(const char* name, char* out, int n) {
+    char leaf[96];
+    app_data_file("projects", out, n);
+    WCHAR wdir[MAX_PATH];
+    u8_to_w(out, wdir, MAX_PATH);
+    CreateDirectoryW(wdir, NULL);
+    _snprintf(leaf, sizeof(leaf), "projects\\%s.txt", name);
+    leaf[sizeof(leaf) - 1] = 0;
+    app_data_file(leaf, out, n);
+}
+
+static void project_edit_cancel(void) {
+    HWND h = g_proj_hwnd;
+    g_proj_hwnd = NULL;          /* first: destroying it sends WM_KILLFOCUS */
+    g_proj_edit_idx = -1;
+    if (h) { DestroyWindow(h); SetFocus(g_hwnd); }
+    g_needs_redraw = 1;
+}
+
+static void projects_load(void) {
+    project_edit_cancel();
+    SidebarSection* s = &g_app.sections[PROJECTS_SECTION];
+    memset(s->items, 0, sizeof(s->items));
+    s->item_count = 0;
+    char pat[MAX_PATH];
+    project_file("*", pat, MAX_PATH);
+    WCHAR wpat[MAX_PATH];
+    u8_to_w(pat, wpat, MAX_PATH);
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW(wpat, &fd);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        char name[48], fp[MAX_PATH];
+        PathRemoveExtensionW(fd.cFileName);
+        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ||
+            !w_to_u8(fd.cFileName, name, sizeof(name))) continue;   /* too long to show */
+        project_file(name, fp, MAX_PATH);
+        add_sb(s, name, fp, "", COL_ACCENT);
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+}
+
+static int project_find(const char* name) {
+    SidebarSection* s = &g_app.sections[PROJECTS_SECTION];
+    for (int i = 0; i < s->item_count; i++)
+        if (_stricmp(s->items[i].name, name) == 0) return i;
+    return -1;
+}
+
+static LRESULT CALLBACK project_edit_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
+
+static void project_rename_start(int idx) {
+    SidebarSection* s = &g_app.sections[PROJECTS_SECTION];
+    if (idx < 0 || idx >= s->item_count) return;
+    project_edit_cancel();
+    WCHAR wname[48];
+    u8_to_w(s->items[idx].name, wname, 48);
+    /* build_sidebar puts it over its row on the next frame */
+    g_proj_hwnd = CreateWindowExW(0, L"EDIT", wname, WS_CHILD | ES_AUTOHSCROLL,
+                                  0, 0, 10, 10, g_hwnd, NULL, GetModuleHandle(NULL), NULL);
+    if (!g_proj_hwnd) return;
+    g_proj_edit_idx = idx;
+    SendMessageW(g_proj_hwnd, WM_SETFONT, (WPARAM)edit_font(), TRUE);
+    SendMessageW(g_proj_hwnd, EM_SETLIMITTEXT, 47, 0);
+    g_proj_oldproc = (WNDPROC)SetWindowLongPtrW(g_proj_hwnd, GWLP_WNDPROC, (LONG_PTR)project_edit_proc);
+    g_needs_redraw = 1;
+}
+
+/* Trim, and reject what can't be a file name or doesn't fit SidebarItem. */
+static int project_clean_name(const WCHAR* in, char* out, int n) {
+    WCHAR w[MAX_PATH];
+    while (*in == L' ') in++;
+    lstrcpynW(w, in, MAX_PATH);
+    int len = (int)wcslen(w);
+    while (len > 0 && (w[len-1] == L' ' || w[len-1] == L'.')) w[--len] = 0;
+    for (int i = 0; i < len; i++)
+        if (w[i] < 32 || wcschr(L"\\/:*?\"<>|", w[i])) return 0;
+    return len > 0 && w_to_u8(w, out, n) > 0;
+}
+
+static void project_rename_commit(void) {
+    if (!g_proj_hwnd) return;
+    SidebarSection* s = &g_app.sections[PROJECTS_SECTION];
+    WCHAR wname[64] = {0};
+    char name[48];
+    int idx = g_proj_edit_idx;
+    GetWindowTextW(g_proj_hwnd, wname, 64);
+    if (idx >= 0 && idx < s->item_count && project_clean_name(wname, name, sizeof(name)) &&
+        strcmp(name, s->items[idx].name) != 0) {
+        char fp[MAX_PATH];
+        WCHAR wold[MAX_PATH], wnew[MAX_PATH];
+        project_file(name, fp, MAX_PATH);
+        u8_to_w(s->items[idx].path, wold, MAX_PATH);
+        u8_to_w(fp, wnew, MAX_PATH);
+        if (!MoveFileW(wold, wnew)) MessageBeep(MB_ICONWARNING);   /* name taken */
+    }
+    projects_load();
+}
+
+static LRESULT CALLBACK project_edit_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_KEYDOWN && wp == VK_RETURN) { project_rename_commit(); return 0; }
+    if (msg == WM_KEYDOWN && wp == VK_ESCAPE) { project_edit_cancel(); return 0; }
+    if (msg == WM_KILLFOCUS) PostMessageW(g_hwnd, WM_PROJECT_EDIT_DONE, 0, (LPARAM)hwnd);
+    return CallWindowProcW(g_proj_oldproc, hwnd, msg, wp, lp);
+}
+
+/* Save the open panels as a new project named after the current folder, and
+   let the user type a better name. */
+static void project_save_new(void) {
+    if (g_app.sections[PROJECTS_SECTION].item_count >=
+        (int)(sizeof(g_app.sections[0].items) / sizeof(g_app.sections[0].items[0]))) return;
+    project_rename_commit();
+    char base[40], name[48], fp[MAX_PATH];
+    WCHAR wtitle[MAX_PATH];
+    u8_to_w(PathFindFileNameA(active_tab()->path), wtitle, MAX_PATH);
+    if (!project_clean_name(wtitle, base, sizeof(base))) strcpy(base, "Project");
+    strcpy(name, base);
+    for (int i = 2; project_find(name) >= 0; i++) _snprintf(name, sizeof(name), "%s (%d)", base, i);
+    project_file(name, fp, MAX_PATH);
+    if (!tabs_write(fp)) { MessageBeep(MB_ICONWARNING); return; }
+    projects_load();
+    project_rename_start(project_find(name));
+}
+
+static void project_open(const char* fp) {
+    FILE* f = u8_fopen(fp, "rb");
+    if (!f) { MessageBeep(MB_ICONWARNING); projects_load(); return; }
+    fclose(f);
+    for (int p = 0; p < MAX_PANELS; p++) {
+        Panel* P = &g_app.panels[p];
+        if (P->tab_count == 0) continue;
+        panel_cancel_edits(p);
+        for (int i = 0; i < P->tab_count; i++) {
+            closed_stack_push(P->tabs[i].path);   /* Ctrl+Shift+T brings them back */
+            tab_free_buffers(&P->tabs[i]);
+        }
+        memset(P, 0, sizeof(*P));
+        P->last_click_item = -1;
+    }
+    /* Drags and zoom refer to panels that are gone. */
+    g_zoom_panel = g_splitter_drag = -1;
+    g_drag_idx = g_drag_panel = -1;
+    g_tab_drag_idx = g_tab_drag_panel = -1;
+    g_tab_drag_active = g_tab_drag_docking = 0;
+    g_app.active_panel = 0;
+    /* Folders without a saved sort start by name, as on launch, instead of
+       inheriting the last folder's (Downloads sorts by date). */
+    g_app.sort_col = 0;
+    g_app.sort_asc = 1;
+    tabs_load(fp, g_user_profile);
+    g_needs_redraw = 1;
+}
+
+/* Right-click menu of a project row */
+static void project_menu(HWND hwnd, int idx, int mx, int my) {
+    SidebarItem it = g_app.sections[PROJECTS_SECTION].items[idx];
+    HMENU m = CreatePopupMenu();
+    AppendMenuA(m, MF_STRING, IDM_PROJECT_OPEN, "Open project");
+    AppendMenuA(m, MF_STRING, IDM_PROJECT_RENAME, "Rename");
+    AppendMenuA(m, MF_SEPARATOR, 0, NULL);
+    AppendMenuA(m, MF_STRING, IDM_PROJECT_UPDATE, "Replace with current panels and tabs");
+    AppendMenuA(m, MF_STRING, IDM_PROJECT_DELETE, "Remove project (folders are kept)");
+    POINT pt = { mx, my };
+    ClientToScreen(hwnd, &pt);
+    int cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, NULL);
+    DestroyMenu(m);
+    if (cmd == IDM_PROJECT_OPEN) strcpy(g_proj_open_path, it.path);
+    else if (cmd == IDM_PROJECT_RENAME) project_rename_start(project_find(it.name));
+    else if (cmd == IDM_PROJECT_UPDATE) { if (!tabs_write(it.path)) MessageBeep(MB_ICONWARNING); }
+    else if (cmd == IDM_PROJECT_DELETE) {
+        WCHAR w[MAX_PATH];
+        u8_to_w(it.path, w, MAX_PATH);
+        DeleteFileW(w);
+        projects_load();
+    }
+    g_needs_redraw = 1;
+}
+
 static void panel_op_flush(void) {
     int op = g_panel_op, p = g_panel_op_panel;
     g_panel_op = 0;
+    if (g_proj_open_path[0]) {
+        char fp[MAX_PATH];
+        strcpy(fp, g_proj_open_path);
+        g_proj_open_path[0] = 0;
+        project_open(fp);
+        return;   /* a queued split/close was for the old panels */
+    }
     if (op == 3) panel_close(p);
     else if (op == 4) tab_dock(p, g_dock_op_tab, g_dock_op_dst, g_dock_op_zone);
     else if (op == 5 && layout_leaf(&g_app.layout, p) >= 0) {
@@ -5721,9 +5931,11 @@ static void show_context_menu(HWND hwnd, int mx, int my) {
         lh = P_STATUS(ap) - ly;
     }
 
-    /* Sidebar bookmark right-click */
+    /* Sidebar project / bookmark right-click */
     int bm_idx = -1;
-    if (sidebar_hit_bookmark(mx, my, &bm_idx)) {
+    int sb_sec = sidebar_hit_item(mx, my, &bm_idx);
+    if (sb_sec == PROJECTS_SECTION) { project_menu(hwnd, bm_idx, mx, my); return; }
+    if (sb_sec == BOOKMARKS_SECTION) {
         HMENU bmenu = CreatePopupMenu();
         AppendMenuA(bmenu, MF_STRING, IDM_REMOVE_BOOKMARK, "Remove from bookmarks");
         POINT pt = { mx, my };
@@ -6305,14 +6517,41 @@ static void build_sidebar(void) {
     render_quad(r, x, y, w, h, COL_HEADER);
     render_scissor(r, 0, (int)y, (int)w, (int)h);
 
-    static const int sec_icons[] = { ICON_BOOKMARK, ICON_STORAGE, ICON_PLACES };
-    float sy = y + 4;
-    for (int s = 0; s < g_app.section_count; s++) {
+    static const int sec_icons[] = { ICON_BOOKMARK, ICON_STORAGE, ICON_PLACES, ICON_RESTORE };
+    if (g_scroll_delta != 0 && ui_hover(&g_ui, x, y, w, h)) {
+        project_rename_commit();
+        g_sidebar_scroll -= g_scroll_delta * 63;   /* clamped below */
+        g_scroll_delta = 0;
+    }
+    float scroll_max = 8 - h;
+    for (int s = 0; s < g_app.section_count; s++)
+        scroll_max += 22 + (g_app.sections[s].expanded ? g_app.sections[s].item_count * 21 + 4 : 0);
+    if (g_sidebar_scroll > scroll_max) g_sidebar_scroll = scroll_max;
+    if (g_sidebar_scroll < 0) g_sidebar_scroll = 0;
+    /* Rows scrolled up under the tab bar must not take its clicks. */
+    int real_mx = g_ui.input.mouse_x;
+    if (g_ui.input.mouse_y < y) g_ui.input.mouse_x = -30000;
+    /* A click that reaches the main window is outside the name editor. */
+    if (g_proj_hwnd && g_mouse_clicked)
+        PostMessageW(g_hwnd, WM_PROJECT_EDIT_DONE, 0, (LPARAM)g_proj_hwnd);
+
+    float sy = y + 4 - g_sidebar_scroll;
+    for (int k = 0; k < g_app.section_count; k++) {
+        int s = SIDEBAR_ORDER[k];
         SidebarSection* sec = &g_app.sections[s];
+        int add_hov = s == PROJECTS_SECTION && ui_hover(&g_ui, x + w - 28, sy, 26, 22);
         int icon = (s == BOOKMARKS_SECTION) ? -1 : sec_icons[s];
         if (ui_section(&g_ui, 300+s, x, sy, w, 22, sec->title, sec->expanded, icon)) {
-            sec->expanded = !sec->expanded;
+            if (add_hov) { sec->expanded = 1; project_save_new(); }
+            else sec->expanded = !sec->expanded;
             g_needs_redraw = 1;
+        }
+        if (s == PROJECTS_SECTION) {
+            render_mdl2(r, ICON_ADD, x + w - 20, sy + 6, 10, add_hov ? COL_TEXT : COL_DIM);
+            if (add_hov) tt_set(sec->item_count >= (int)(sizeof(sec->items) / sizeof(sec->items[0]))
+                                ? "Project list is full" : "Save open panels and tabs as a project",
+                                (int)(x + w - 15), (int)sy);
+            if (!sec->expanded && g_proj_hwnd) project_edit_cancel();
         }
         if (s == BOOKMARKS_SECTION)
             draw_bookmark(r, x + 16, sy + (22 - 13) / 2, 9, 13, COL_SUBTEXT);
@@ -6331,11 +6570,22 @@ static void build_sidebar(void) {
             } else if (active) render_quad(r, x+2, iy, w-4, 21, COL_SELECTED);
             else if (hov) render_quad(r, x+2, iy, w-4, 21, COL_HOVER);
             float ty = iy + (21 - r->font_height) / 2;
-            if (it->icon_tex)
+            if (s == PROJECTS_SECTION)
+                render_mdl2(r, ICON_RESTORE, x + 15, iy + 5, 11, it->icon_color);
+            else if (it->icon_tex)
                 render_icon(r, it->icon_tex, x+12, iy+2, ICON_SIZE, ICON_SIZE);
             else
                 render_folder_icon(r, x+14, iy+5, 11, it->icon_color);
             render_text(r, it->name, x+32, ty, COL_TEXT);
+            if (s == PROJECTS_SECTION && g_proj_hwnd && i == g_proj_edit_idx) {
+                int first = !IsWindowVisible(g_proj_hwnd);
+                SetWindowPos(g_proj_hwnd, NULL, (int)x + 30, (int)iy + 2, (int)w - 36, 17,
+                             SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                if (first) {
+                    SendMessageW(g_proj_hwnd, EM_SETSEL, 0, -1);
+                    SetFocus(g_proj_hwnd);
+                }
+            }
             if (it->short_path[0]) {
                 int nw = render_text_width(r, it->name);
                 float px = x + 32 + nw + 4;
@@ -6358,7 +6608,11 @@ static void build_sidebar(void) {
             }
             int suppress_click = (s == BOOKMARKS_SECTION && g_bm_drag_active && g_bm_drag_idx == i);
             if (ui_clicked(&g_ui, 400+s*20+i, x, iy, w, 21) && !suppress_click) {
-                if (strncmp(it->path, "shell:", 6) == 0) {
+                if (s == PROJECTS_SECTION) {
+                    strcpy(g_proj_open_path, it->path);
+                    g_needs_redraw = 1;
+                }
+                else if (strncmp(it->path, "shell:", 6) == 0) {
                     WCHAR wsp[MAX_PATH]; u8_to_w(it->path, wsp, MAX_PATH);
                     ShellExecuteW(NULL, L"open", wsp, NULL, NULL, SW_SHOWNORMAL);
                 }
@@ -6413,6 +6667,7 @@ static void build_sidebar(void) {
         }
         sy += 4;
     }
+    g_ui.input.mouse_x = real_mx;
     render_scissor_reset(r);
     render_quad(r, SIDEBAR_W-1, CONTENT_TOP, 1, h, COL_BORDER);
 
@@ -8128,6 +8383,240 @@ static void watch_on_change(int p) {
     else SetTimer(g_hwnd, TIMER_WATCH_DEBOUNCE, WATCH_DEBOUNCE_MS, NULL);  /* re-arms */
 }
 
+/* ---- Command-line control ----
+   `FilePathX.exe --list` / `--open <folder>` drive the running window, so
+   scripts and AI agents can use it. The short-lived CLI process sends a
+   CtlReq over WM_COPYDATA (wParam = its own reply window) and the running
+   instance answers with UTF-8 text the same way before returning CTL_*.
+   Panels and tabs are numbered from 1; panels in layout order. */
+#define CTL_MAGIC 0x46505831   /* "FPX1" */
+enum { CTL_UNSUPPORTED = 0, CTL_OK, CTL_BUSY, CTL_ERROR };   /* 0 = DefWindowProc */
+enum { CTL_LIST, CTL_OPEN };
+#define CTL_TAB_NEW 0
+typedef struct {
+    int  cmd;
+    int  panel;              /* 0 = active panel */
+    int  tab;                /* CTL_TAB_NEW, or a tab number */
+    char path[MAX_PATH];     /* absolute, UTF-8 */
+} CtlReq;
+
+/* 1 only while the main loop itself is pumping. A request that lands inside
+   a menu, dialog, drag or build_ui must not move tabs under that code. */
+static int g_ctl_idle = 0;
+
+static int ctl_panel_at(int number) {
+    int first = layout_panel_step(&g_app.layout, -1, 0), p = first;
+    if (number < 1 || number > layout_panel_count(&g_app.layout)) return -1;
+    while (--number) p = layout_panel_step(&g_app.layout, p, 1);
+    return p;
+}
+
+static int ctl_run(CtlReq* q, char* out, int n) {
+    out[0] = 0;
+    if (!g_ctl_idle || g_edit_hwnd || g_addr_hwnd || g_proj_hwnd || g_batch_active ||
+        (g_mouse_down && GetKeyState(VK_LBUTTON) < 0)) return CTL_BUSY;
+
+    if (q->cmd == CTL_LIST) {
+        int len = 0;
+        for (int i = 1; i <= layout_panel_count(&g_app.layout); i++) {
+            int p = ctl_panel_at(i);
+            const Panel* P = &g_app.panels[p];
+            for (int t = 0; t < P->tab_count; t++) {
+                int k = _snprintf(out + len, n - len, "panel=%d tab=%d%s path=%s\n", i, t + 1,
+                                  t != P->active_tab ? "" :
+                                  p == g_app.active_panel ? " focused" : " visible",
+                                  P->tabs[t].path);
+                if (k < 0 || k >= n - len) { out[len] = 0; return CTL_OK; }
+                len += k;
+            }
+        }
+        return CTL_OK;
+    }
+    if (q->cmd != CTL_OPEN) {
+        _snprintf(out, n, "unknown command\n");
+        return CTL_ERROR;
+    }
+
+    int p = q->panel ? ctl_panel_at(q->panel) : g_app.active_panel;
+    if (p < 0) {
+        _snprintf(out, n, "no panel %d (there are %d)\n", q->panel, layout_panel_count(&g_app.layout));
+        return CTL_ERROR;
+    }
+    Panel* P = &g_app.panels[p];
+    if (q->tab < 0 || q->tab > P->tab_count) {
+        _snprintf(out, n, "no tab %d in that panel (there are %d)\n", q->tab, P->tab_count);
+        return CTL_ERROR;
+    }
+    if (q->tab == CTL_TAB_NEW && P->tab_count >= MAX_TABS) {
+        _snprintf(out, n, "that panel already has the maximum of %d tabs\n", MAX_TABS);
+        return CTL_ERROR;
+    }
+    panel_cancel_edits(p);
+    g_app.active_panel = p;
+    if (g_zoom_panel >= 0) { g_zoom_panel = p; layout_update(); }
+    if (q->tab == CTL_TAB_NEW) {
+        new_tab(q->path);
+    } else {
+        P->active_tab = q->tab - 1;
+        tab_navigate(&P->tabs[P->active_tab], q->path, 1);
+    }
+    g_needs_redraw = 1;
+    int number = 1;
+    while (ctl_panel_at(number) != p) number++;
+    _snprintf(out, n, "panel=%d tab=%d focused path=%s\n", number, P->active_tab + 1,
+              P->tabs[P->active_tab].path);
+    return CTL_OK;
+}
+
+static LRESULT ctl_on_copydata(HWND from, const COPYDATASTRUCT* cd) {
+    static char reply[MAX_PANELS * MAX_TABS * (MAX_PATH + 40)];
+    if (!cd || cd->dwData != CTL_MAGIC || cd->cbData != sizeof(CtlReq)) return CTL_UNSUPPORTED;
+    CtlReq q;
+    memcpy(&q, cd->lpData, sizeof(q));
+    q.path[MAX_PATH - 1] = 0;
+    int res = ctl_run(&q, reply, sizeof(reply));
+    COPYDATASTRUCT back = { CTL_MAGIC, (DWORD)strlen(reply) + 1, reply };
+    SendMessageTimeoutW(from, WM_COPYDATA, (WPARAM)g_hwnd, (LPARAM)&back,
+                        SMTO_ABORTIFHUNG, 1000, NULL);
+    return res;
+}
+
+/* ---- CLI side ---- */
+static void ctl_print(int err, const char* s) {
+    HANDLE h = GetStdHandle(err ? STD_ERROR_HANDLE : STD_OUTPUT_HANDLE);
+    DWORD mode, wr;
+    if (!h || h == INVALID_HANDLE_VALUE) {
+        /* GUI-subsystem exe started from a console without redirection */
+        AttachConsole(ATTACH_PARENT_PROCESS);
+        h = CreateFileW(L"CONOUT$", GENERIC_READ | GENERIC_WRITE,
+                        FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+        if (h == INVALID_HANDLE_VALUE) return;
+    }
+    if (GetConsoleMode(h, &mode)) {
+        int wn = MultiByteToWideChar(CP_UTF8, 0, s, -1, NULL, 0);
+        WCHAR* w = (WCHAR*)malloc(wn * sizeof(WCHAR));
+        if (!w) return;
+        u8_to_w(s, w, wn);
+        WriteConsoleW(h, w, wn - 1, &wr, NULL);
+        free(w);
+    } else {
+        WriteFile(h, s, (DWORD)strlen(s), &wr, NULL);
+    }
+}
+
+static char* g_ctl_reply;
+
+static LRESULT CALLBACK ctl_reply_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_COPYDATA) {
+        const COPYDATASTRUCT* cd = (const COPYDATASTRUCT*)lp;
+        if (cd->dwData != CTL_MAGIC || cd->cbData == 0) return 0;
+        free(g_ctl_reply);
+        g_ctl_reply = (char*)malloc(cd->cbData);
+        if (!g_ctl_reply) return 0;
+        memcpy(g_ctl_reply, cd->lpData, cd->cbData);
+        g_ctl_reply[cd->cbData - 1] = 0;
+        return 1;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+static int ctl_fail(const char* msg) {
+    ctl_print(1, "FilePathX: ");
+    ctl_print(1, msg);
+    return 1;
+}
+
+/* Whole-string positive number, else 0. */
+static int ctl_number(const WCHAR* s) {
+    WCHAR* end;
+    long v = wcstol(s, &end, 10);
+    return (*s && !*end && v > 0 && v < 10000) ? (int)v : 0;
+}
+
+static const char CTL_HELP[] =
+    "usage:\n"
+    "  FilePathX.exe --list\n"
+    "      Print every open tab: panel=N tab=N [focused|visible] path=...\n"
+    "  FilePathX.exe --open <folder> [--tab N|new] [--panel N]\n"
+    "      Show a folder in tab N, or in a new tab (default). --panel defaults\n"
+    "      to the focused panel. Starts FilePathX if it isn't running.\n"
+    "Exit code: 0 done, 1 failed, 2 bad arguments.\n";
+
+/* Returns the process exit code, or -1 to start the file manager normally. */
+static int ctl_main(void) {
+    int argc = 0;
+    WCHAR** argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    if (!argv || argc < 2 || wcsncmp(argv[1], L"--", 2) != 0) return -1;
+
+    CtlReq q = {0};
+    const WCHAR* folder = NULL;
+    int bad = 0, have_opt = 0;
+    if (wcscmp(argv[1], L"--help") == 0) { ctl_print(0, CTL_HELP); return 0; }
+    if (wcscmp(argv[1], L"--list") == 0) q.cmd = CTL_LIST;
+    else if (wcscmp(argv[1], L"--open") == 0 && argc > 2) { q.cmd = CTL_OPEN; folder = argv[2]; }
+    else bad = 1;
+    for (int i = folder ? 3 : 2; i < argc && !bad; i += 2) {
+        have_opt = 1;
+        if (i + 1 >= argc) bad = 1;
+        else if (wcscmp(argv[i], L"--tab") == 0) {
+            q.tab = ctl_number(argv[i + 1]);
+            if (!q.tab && wcscmp(argv[i + 1], L"new") != 0) bad = 1;
+        } else if (wcscmp(argv[i], L"--panel") == 0) {
+            if (!(q.panel = ctl_number(argv[i + 1]))) bad = 1;
+        } else bad = 1;
+    }
+    if (bad || (q.cmd == CTL_LIST && have_opt)) { ctl_print(1, CTL_HELP); return 2; }
+
+    if (folder) {
+        WCHAR full[MAX_PATH];
+        DWORD n = GetFullPathNameW(folder, MAX_PATH, full, NULL);
+        if (n == 0 || n >= MAX_PATH || !w_to_u8(full, q.path, MAX_PATH))
+            return ctl_fail("folder path is invalid or too long\n");
+        if (!PathIsDirectoryW(full)) return ctl_fail("folder not found\n");
+    }
+
+    HWND target = FindWindowW(L"FilePathXClass", NULL);
+    if (!target) {
+        if (q.cmd == CTL_LIST) return ctl_fail("not running\n");
+        WCHAR exe[MAX_PATH];
+        STARTUPINFOW si = { sizeof(si) };
+        PROCESS_INFORMATION pi;
+        GetModuleFileNameW(NULL, exe, MAX_PATH);
+        if (!CreateProcessW(exe, NULL, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi))
+            return ctl_fail("could not start FilePathX\n");
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
+
+    WNDCLASSW wc = {0};
+    wc.lpfnWndProc = ctl_reply_proc;
+    wc.hInstance = GetModuleHandleW(NULL);
+    wc.lpszClassName = L"FilePathXCtlReply";
+    RegisterClassW(&wc);
+    HWND me = CreateWindowExW(0, wc.lpszClassName, L"", 0, 0, 0, 0, 0,
+                              HWND_MESSAGE, NULL, wc.hInstance, NULL);
+    COPYDATASTRUCT cd = { CTL_MAGIC, sizeof(q), &q };
+    /* Busy (starting up, or the user is mid-drag / in a menu): keep trying. */
+    for (DWORD t0 = GetTickCount(); GetTickCount() - t0 < 10000; Sleep(100)) {
+        if (!target && !(target = FindWindowW(L"FilePathXClass", NULL))) continue;
+        DWORD_PTR res = 0;
+        if (!SendMessageTimeoutW(target, WM_COPYDATA, (WPARAM)me, (LPARAM)&cd,
+                                 SMTO_ABORTIFHUNG, 5000, &res))
+            return ctl_fail("the running window did not answer (hung, or running as administrator)\n");
+        if (res == CTL_BUSY) continue;
+        if (res == CTL_UNSUPPORTED)
+            return ctl_fail("the running window is an older version; restart FilePathX\n");
+        if (res != CTL_OK) return ctl_fail(g_ctl_reply ? g_ctl_reply : "request failed\n");
+        if (g_ctl_reply) ctl_print(0, g_ctl_reply);
+        if (q.cmd == CTL_OPEN) {
+            if (IsIconic(target)) ShowWindowAsync(target, SW_RESTORE);
+            SetForegroundWindow(target);
+        }
+        return 0;
+    }
+    return ctl_fail("busy (open menu, dialog, rename or drag); nothing was changed\n");
+}
+
 /* ---- Window proc ---- */
 static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
@@ -8583,6 +9072,10 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (g_edit_hwnd) inline_rename_commit();
         return 0;
 
+    case WM_PROJECT_EDIT_DONE:
+        if (g_proj_hwnd && (HWND)lp == g_proj_hwnd) project_rename_commit();
+        return 0;
+
     case WM_APP + 20:
         /* Recursive scan progress tick — re-run match against grown index */
         if (g_ff_active) {
@@ -8616,6 +9109,9 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
 
+    case WM_COPYDATA:
+        return ctl_on_copydata((HWND)wp, (const COPYDATASTRUCT*)lp);
+
     case WM_SCAN_DONE:
         scan_on_done((ScanResult*)lp);
         return 0;
@@ -8632,7 +9128,7 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
 
     case WM_CTLCOLOREDIT: {
-        if ((HWND)lp != g_edit_hwnd && (HWND)lp != g_addr_hwnd) break;
+        if ((HWND)lp != g_edit_hwnd && (HWND)lp != g_addr_hwnd && (HWND)lp != g_proj_hwnd) break;
         HDC hdc_edit = (HDC)wp;
         /* Pull colours from the active theme so light themes get dark text
            on a light background instead of the old hardcoded pair. Cached
@@ -8689,6 +9185,9 @@ static HGLRC create_gl_context(HDC hdc) {
 /* ---- Entry point ---- */
 int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR cmdLine, int cmdShow) {
     (void)hPrev; (void)cmdLine;
+
+    int ctl = ctl_main();
+    if (ctl >= 0) return ctl;
 
     /* Declare per-monitor DPI awareness so mouse coords and window size stay
        in the same coord space when on a high-DPI / scaled monitor. Resolved
@@ -8805,7 +9304,9 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR cmdLine, int cmdShow)
     WCHAR wcwd[MAX_PATH];
     if (GetCurrentDirectoryW(MAX_PATH, wcwd) == 0) strcpy(cwd, "C:\\");
     else w_to_u8(wcwd, cwd, MAX_PATH);
-    tabs_load(cwd);
+    char tabs_fp[MAX_PATH];
+    app_data_file("tabs.txt", tabs_fp, MAX_PATH);
+    tabs_load(tabs_fp, cwd);
 
     /* Background update check (throttled to once per 24 h) */
     {
@@ -8820,7 +9321,12 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR cmdLine, int cmdShow)
 
     MSG msg;
     while (1) {
-        while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) {
+        while (1) {
+            /* Sent messages (WM_COPYDATA) are delivered inside PeekMessage */
+            g_ctl_idle = 1;
+            BOOL got = PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE);
+            g_ctl_idle = 0;
+            if (!got) break;
             if (msg.message == WM_QUIT) goto done;
             TranslateMessage(&msg); DispatchMessageW(&msg);
         }
