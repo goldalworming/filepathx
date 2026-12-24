@@ -10,6 +10,7 @@ A fast, keyboard-friendly Windows file manager written in pure C with OpenGL 3.3
 - **Tabbed browsing** with drag-to-reorder; `Ctrl+T` opens a new tab pointing to the *current folder* (not "This PC"), so you can branch off your current location instantly
 - **Tab and bookmark persistence** — your open tabs, active tab and bookmarks are restored on the next launch
 - **Split view** — two independent panels side by side (`Ctrl+\`), each with its own tabs, view mode, selection and scroll position. Drag-and-drop works across panels
+- **Projects** — save the open panels and tabs under a name (`+` next to *Projects* in the sidebar) and bring the whole arrangement back with one click. Right-click a project to rename it, replace it with the current panels and tabs, or remove it. Browsing never changes a saved project; opening one replaces the current tabs (`Ctrl+Shift+T` reopens the last 10)
 - **View modes per folder**: Details, Small Icons, Large Icons — the choice is remembered per directory via an LRU cache (capped at 200 entries)
 - **Per-folder sort memory** — sort column and direction are remembered per directory (LRU, capped at 200)
 - **Time grouping in the Downloads folder** — entries are bucketed into *Today*, *Yesterday*, *This Week*, *Last Week*, *This Month*, *Last Month*, *Older* headers so recent downloads are always at the top
@@ -33,6 +34,7 @@ A fast, keyboard-friendly Windows file manager written in pure C with OpenGL 3.3
 - **Recycle Bin** entry in the sidebar opens the system Recycle Bin
 - **Bookmarks** sidebar — right-click *Remove from bookmarks*; bookmarks are saved to `%APPDATA%\filepathx\bookmarks.txt`
 - **File-system watcher** — directory contents auto-refresh when files are added/removed/renamed externally
+- **Scriptable / AI-controllable** — `--list` and `--open <folder> --tab N` drive the running window from the command line (see [Control from scripts and AI agents](#control-from-scripts-and-ai-agents))
 - **Auto-update** — checks GitHub Releases in the background (at most once per 24 h); when a newer version exists a dot appears on the Settings button and *Settings → General → Updates* offers one-click *Install and restart*
 
 ### Rendering & platform
@@ -102,12 +104,41 @@ builds the stripped release exe, the portable `build\FilePathX-win64.zip`
 | `Ctrl+A` | Select all |
 | Type letters | Jump to file by prefix |
 
+## Control from scripts and AI agents
+
+`FilePathX.exe` doubles as a command-line client for the window that is already open, so any
+AI agent that can run a command can use it:
+
+```powershell
+FilePathX.exe --list | Out-String                              # every open tab
+FilePathX.exe --open "D:\Projects" | Out-String                # new tab in the focused panel
+FilePathX.exe --open "D:\Projects" --tab 2 | Out-String        # reuse tab 2
+FilePathX.exe --open "D:\Projects" --tab new --panel 2 | Out-String
+```
+
+`--list` prints one line per tab. `focused` is the active tab of the focused panel, `visible`
+the active tab of another panel:
+
+```
+panel=1 tab=1 path=C:\Windows
+panel=1 tab=2 focused path=D:\Projects
+panel=2 tab=1 visible path=C:\Users
+```
+
+- Panels and tabs count from 1, tabs left to right and panels in layout order. Numbers shift when tabs are
+  closed or moved, so run `--list` right before targeting one.
+- `--open` starts FilePathX if it isn't running, and prints the tab it used.
+- Exit code: `0` done, `1` failed (reason on stderr), `2` bad arguments. While a menu, dialog,
+  rename or drag is in progress the command waits up to 10 s, then fails without changing anything.
+- In PowerShell keep the `| Out-String`: it makes the shell wait for the output and exit code.
+
 ## Persistence
 
 State is saved under `%APPDATA%\filepathx\`:
 
 - `bookmarks.txt` — one path per line
 - `tabs.txt` — active index + one path per line
+- `projects\<name>.txt` — one file per project, same format as `tabs.txt`
 - `sort.txt` — per-folder sort preference (LRU, capped at 200)
 - `view.txt` — per-folder view mode (LRU)
 - `settings.ini` — theme-independent preferences (font size, row density, terminal)
