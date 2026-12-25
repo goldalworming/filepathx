@@ -6749,6 +6749,16 @@ static int click_opens_entry(DWORD now, int i) {
     return 1;
 }
 
+/* Selected item: filled in the focused panel, only outlined in the others. */
+static void draw_selection(Renderer* r, float x, float y, float w, float h) {
+    if (g_app.active_panel == g_focused_panel) { render_quad(r, x, y, w, h, COL_SELECTED); return; }
+    uint32_t c = (COL_ACCENT & 0x00FFFFFF) | 0x90000000;
+    render_quad(r, x, y, w, 1, c);
+    render_quad(r, x, y + h - 1, w, 1, c);
+    render_quad(r, x, y + 1, 1, h - 2, c);
+    render_quad(r, x + w - 1, y + 1, 1, h - 2, c);
+}
+
 static void build_file_list(float lx, float ly, float lw, float lh) {
     Renderer* r = &g_renderer;
     Tab* t = active_tab();
@@ -6833,7 +6843,7 @@ static void build_file_list(float lx, float ly, float lw, float lh) {
             float iw = item_w - 4, ih = item_h - 4;
             int hov = ui_hover(&g_ui, ix, iy, iw, ih);
             int sel = t->sel_mask[i];
-            if (sel) render_quad(r, ix, iy, iw, ih, COL_SELECTED);
+            if (sel) draw_selection(r, ix, iy, iw, ih);
             else if (hov) render_quad(r, ix, iy, iw, ih, COL_HOVER);
 
             FileEntry* e = &t->entries[i];
@@ -7168,7 +7178,7 @@ static void build_file_list(float lx, float ly, float lw, float lh) {
         int hov = ui_hover(&g_ui, lx, ry, rw, ROW_H);
         int sel = t->sel_mask[i];
 
-        if (sel) render_quad(r, lx, ry, rw, ROW_H, COL_SELECTED);
+        if (sel) draw_selection(r, lx, ry, rw, ROW_H);
         else if (hov) render_quad(r, lx, ry, rw, ROW_H, COL_HOVER);
 
         float ty = ry + (ROW_H - r->font_height) / 2;
@@ -8105,7 +8115,12 @@ static void build_panel_status(int p) {
     float y = P_STATUS(p);
     render_quad(r, n->x, y, n->w, STATUS_BAR_H, COL_HEADER);
     render_quad(r, n->x, y, n->w, 1, COL_BORDER);
-    render_panel_status(r, p, n->x, n->x + n->w, y);
+    /* Only the focused panel shows its status; the others reveal theirs on
+       hover, or when a scan has something to say. */
+    Tab* t = &g_app.panels[p].tabs[g_app.panels[p].active_tab];
+    if (p == g_focused_panel || t->loading || t->scan_timed_out ||
+        ui_hover(&g_ui, n->x, y, n->w, STATUS_BAR_H))
+        render_panel_status(r, p, n->x, n->x + n->w, y);
 }
 
 static void build_ui(void) {
@@ -8155,8 +8170,11 @@ static void build_ui(void) {
     panel_op_flush();
     layout_update();
 
-    /* Focus follows click: clicking in any panel makes it active */
-    if (g_mouse_clicked && g_splitter_drag < 0) {
+    /* Focus follows click: clicking in any panel makes it active. The window
+       buttons sit on top of the top-right panel but don't belong to it. */
+    int win_btns_left = g_width - WIN_BTN_W * 3;
+    int on_win_btns = g_mouse_y < TAB_BAR_H && g_mouse_x >= win_btns_left;
+    if (g_mouse_clicked && g_splitter_drag < 0 && !on_win_btns) {
         int hit = layout_panel_at(&g_app.layout, (float)g_mouse_x, (float)g_mouse_y);
         if (hit >= 0 && layout_splitter_at(&g_app.layout, (float)g_mouse_x, (float)g_mouse_y,
                                            SPLITTER_HIT_W / 2.0f, TAB_BAR_H) < 0)
@@ -8176,7 +8194,6 @@ static void build_ui(void) {
     int split_clk = g_ui.input.mouse_clicked, split_dbl = g_ui.input.mouse_dblclick;
     if (on_splitter) g_ui.input.mouse_clicked = g_ui.input.mouse_dblclick = 0;
 
-    int win_btns_left = g_width - WIN_BTN_W * 3;
     int saved_active = g_app.active_panel;
     g_focused_panel = saved_active;
     g_in_panel_loop = 1;
@@ -8198,6 +8215,11 @@ static void build_ui(void) {
         build_file_list(panel_x, P_CONTENT(p) + COL_HDR_H,
                         panel_w, P_STATUS(p) - P_CONTENT(p) - COL_HDR_H);
         build_panel_status(p);
+        /* Fade unfocused panels toward the background, below the tab strip
+           (the window buttons are drawn over the top-right one). */
+        if (p != saved_active)
+            render_quad(&g_renderer, panel_x, top + TAB_BAR_H, panel_w, n->h - TAB_BAR_H,
+                        (COL_BG & 0x00FFFFFF) | 0x66000000);
     }
     g_in_panel_loop = 0;
     g_app.active_panel = saved_active;
@@ -8283,20 +8305,6 @@ static void build_ui(void) {
             else
                 render_quad(r, a->x, a->y + a->h - 1, a->w, 2, col);
         }
-    }
-
-    /* Focused panel: frame everything below its tab strip, so it's clear
-       where keys and paste go. Hidden with a single visible panel (nothing to
-       tell apart) and while a drag outlines its own target panel. */
-    if (g_zoom_panel < 0 && layout_panel_count(&g_app.layout) > 1 &&
-        g_drop_hover_panel < 0 && !(g_tab_drag_active && g_tab_drag_docking)) {
-        Renderer* r = &g_renderer;
-        LNode* n = prect(g_app.active_panel);
-        float fx = n->x, fw = n->w, fy = n->y + TAB_BAR_H, fh = n->h - TAB_BAR_H;
-        render_quad(r, fx, fy, fw, 2, COL_ACCENT);
-        render_quad(r, fx, fy + fh - 2, fw, 2, COL_ACCENT);
-        render_quad(r, fx, fy, 2, fh, COL_ACCENT);
-        render_quad(r, fx + fw - 2, fy, 2, fh, COL_ACCENT);
     }
 
     /* Restore real input BEFORE the overlays render so their own widgets
